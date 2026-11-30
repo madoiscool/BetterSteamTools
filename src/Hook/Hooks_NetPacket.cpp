@@ -15,6 +15,7 @@
 #include "Utils/Tickets/EticketClient.h"
 #include "Utils/Support/FnvHash.h"
 #include "Utils/CloudRedirect/CloudRedirectHost.h"
+#include "Utils/FamilySharing/PresenceFilter.h"
 #include "Utils/Achievements/LocalAchievements.h"
 #include "Steam/NetPacket.h"
 #include "OSTPlatform/include/Memory.h"
@@ -58,7 +59,7 @@ namespace {
     uint8  g_SendNewBody[kMaxBodySize];
     uint32 g_cbSendNewBody = 0;
     bool   g_NeedReplaceSend = false;
-    bool   g_SuppressSend    = false;   // drop the outbound frame entirely (cloud RPC answered locally)
+    bool   g_SuppressSend    = false;   // cloud RPC answered locally, or selected RP upload
     uint8  g_SendPacketPool[kPacketPoolSize][kMaxPacketSize];
     int    g_SendPacketPoolIdx = 0;
 
@@ -277,6 +278,41 @@ namespace {
     constexpr uint32 HASH_JOB_GetUserAchievements = Fnv1aHash("Player.GetUserAchievements#1");
 
 } // anonymous namespace
+
+
+// Hypothesis: filtering outbound announcements may avoid creating a conflicting
+// CM family lease. This has not been established against the live service.
+// Other APIs can still enforce ownership. ClientLoggedOff is never suppressed.
+namespace Hooks_NetPacket_FamilySharing {
+    FamilySharing::AppIds Targets() {
+        const auto settings = Config::GetFamilySharingSettings();
+        if (!settings.experimentalPresenceFilter) return {};
+        const auto luaIds = LuaConfig::GetAllDepotIds();
+        return FamilySharing::SelectTargets(settings.experimentalPresenceFilter, settings.appIds,
+            FamilySharing::AppIds(luaIds.begin(), luaIds.end()),
+            FamilySharing::ObservedFamilyApps().Snapshot(), settings.allLuaApps, settings.allFamilyApps);
+    }
+
+    template<class Message, class Filter>
+    void FilterRecv(const uint8* body, uint32 size, Filter filter, const char* name) {
+        const auto targets = Targets();
+        if (targets.empty()) return;
+        Message message;
+        if (!message.ParseFromArray(body, size)) {
+            LOG_NETPACKET_WARN("FamilySharing: could not parse {}; forwarding unchanged", name);
+            return;
+        }
+        if (!filter(message, targets)) return;
+        const auto encodedSize = message.ByteSizeLong();
+        if (encodedSize > kMaxBodySize || !message.SerializeToArray(g_NewBody, kMaxBodySize)) {
+            LOG_NETPACKET_WARN("FamilySharing: could not encode {}; forwarding unchanged", name);
+            return;
+        }
+        g_cbNewBody = static_cast<uint32>(encodedSize);
+        g_NeedReplaceBody = true;
+        LOG_NETPACKET_INFO("FamilySharing: filtered {} for explicitly selected Lua apps", name);
+    }
+}
 
 
 // ════════════════════════════════════════════════════════════════
@@ -1793,6 +1829,13 @@ namespace Hooks_NetPacket_OnlineFix {
             }
         }
 
+        const int originalCount = msg.games_played_size();
+        if (FamilySharing::FilterGamesPlayed(msg, Hooks_NetPacket_FamilySharing::Targets())) {
+            patched = true;
+            LOG_NETPACKET_INFO("FamilySharing: GamesPlayed entries {} -> {} (experiment)",
+                               originalCount, msg.games_played_size());
+        }
+
         if (!patched) return false;
 
         g_cbSendNewBody = static_cast<uint32>(msg.ByteSizeLong());
@@ -2161,6 +2204,16 @@ namespace {
 
         case k_EMsgClientRichPresenceUpload:           // 7501
             Hooks_NetPacket_RichPresence::TrackRPSend(pBody, cbBody);
+            {
+                CMsgProtoBufHeader header;
+                if (header.ParseFromArray(pHdr, cbHdr) &&
+                    FamilySharing::ShouldSuppressRichPresence(
+                        header, Hooks_NetPacket_FamilySharing::Targets())) {
+                    g_SuppressSend = true;
+                    LOG_NETPACKET_DEBUG("FamilySharing: withheld routed RP upload for appid {}",
+                                        header.routing_appid());
+                }
+            }
             return;
 
         case k_EMsgClientGetUserStats:               // 818
@@ -2229,10 +2282,22 @@ namespace {
 
         switch (eMsg) {
 
-        case k_EMsgServiceMethodResponse: {     // 147
+        case k_EMsgServiceMethod:              // 146: unsolicited notification
+        case k_EMsgServiceMethodResponse: {    // 147: RPC response
             CMsgProtoBufHeader hdr;
-            if (hdr.ParseFromArray(pHdr, cbHdr) && hdr.has_target_job_name())
+            if (!hdr.ParseFromArray(pHdr, cbHdr) || !hdr.has_target_job_name()) return;
+            if (FamilySharing::IsRunningAppsServiceMessage(static_cast<uint32_t>(eMsg), hdr)) {
+                LOG_NETPACKET_INFO("FamilySharing: received NotifyRunningApps via eMsg {}",
+                                   static_cast<uint32>(eMsg));
+                Hooks_NetPacket_FamilySharing::FilterRecv<CFamilyGroupsClient_NotifyRunningApps_Notification>(
+                    pBody, cbBody, FamilySharing::FilterRunningApps, "NotifyRunningApps");
+            } else if (eMsg == k_EMsgServiceMethodResponse) {
+                // A notification must never enter RPC response handlers: their
+                // schemas and pending-job bookkeeping apply only to replies.
                 RecvServiceJob(hdr.target_job_name().c_str(), pBody, cbBody, pHdr, cbHdr);
+            } else {
+                LOG_NETPACKET_DEBUG("Recv notification target_job_name: {}", hdr.target_job_name());
+            }
             return;
         }
 
@@ -2240,6 +2305,17 @@ namespace {
         // case k_EMsgClientRequestEncryptedAppTicketResponse:     // 5527
         //     Hooks_NetPacket_ETicket::HandleEncryptedAppTicketResponse(pBody, cbBody);
         //     return;
+
+        case k_EMsgClientSharedLibraryStopPlaying:     // 9406
+            Hooks_NetPacket_FamilySharing::FilterRecv<CMsgClientSharedLibraryStopPlaying>(
+                pBody, cbBody, FamilySharing::FilterStopPlaying, "SharedLibraryStopPlaying");
+            return;
+
+        case k_EMsgClientLoggedOff:                    // 757
+            FamilySharing::ObservedFamilyApps().Clear();
+            LOG_NETPACKET_WARN("ClientLoggedOff received; forwarding unchanged. "
+                               "The family presence experiment cannot override a server disconnect.");
+            return;
 
         case k_EMsgClientGetUserStatsResponse:     // 819
             g_NeedReplaceBody = Hooks_NetPacket_UserStats::HandleRecv_ClientGetUserStatsResponse(
@@ -2305,8 +2381,8 @@ namespace {
             SendJob(eMsg, pBody, cbBody, pHdr, cbHdr);
 
             if (g_SuppressSend) {
-                // CloudRedirect answered this RPC locally; do not forward to
-                // Valve. Report success so Steam treats the frame as sent.
+                // A local cloud reply or the opt-in family presence filter
+                // consumed this frame. Preserve the caller's send semantics.
                 return true;
             }
 
