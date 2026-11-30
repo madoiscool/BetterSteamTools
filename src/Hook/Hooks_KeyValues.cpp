@@ -5,7 +5,6 @@
 #include "HookMacros.h"
 #include "dllmain.h"
 #include "OSTPlatform/include/DynamicLibrary.h"
-#include <string>
 
 namespace {
 
@@ -42,14 +41,6 @@ namespace {
 } // anonymous namespace
 
 namespace Hooks_KeyValues {
-
-    std::string FindKeyString(KeyValues* root, const char* key) {
-        if (!root || !key || !oFindOrCreateKey) return {};
-        KeyValues* node = oFindOrCreateKey(root, key, /*create*/false, nullptr);
-        if (!node || node->m_iDataType != KV_TYPE_STRING || !node->m_sValue)
-            return {};
-        return std::string(node->m_sValue);
-    }
 
     void Install() {
         RESOLVE_C(FindOrCreateKey);

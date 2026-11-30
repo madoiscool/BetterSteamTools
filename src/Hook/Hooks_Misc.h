@@ -36,9 +36,4 @@ namespace Hooks_Misc {
     // Get localized game name via GetAppDataFromAppInfo (cached).
     std::string GetGameNameByAppID(AppId_t appId);
 
-    // Read an arbitrary appinfo string value by path (e.g.
-    // "depots/<id>/manifests/<branch>/gid") via GetAppDataFromAppInfo.
-    // Empty string on miss. Not cached.
-    std::string GetAppInfoString(AppId_t appId, const char* keyPath);
-
 }

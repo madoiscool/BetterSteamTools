@@ -1,8 +1,6 @@
 #include "Hooks_Manifest.h"
 #include "HookMacros.h"
 #include "dllmain.h"
-#include "Hooks_Misc.h"
-#include "Hooks_KeyValues.h"
 #include "Hooks_SteamUI.h"
 #include "OSTPlatform/include/Thread.h"
 #include "Utils/SteamMetadata/ManifestCache.h"
@@ -191,34 +189,6 @@ namespace {
         // Before the override pass, so what is cached is Steam's GID.
         RecordDepots(pDepotInfo);
         RecordDepots(pSharedDepotInfo);
-
-        // ── DIAGNOSTIC: beta-branch auto-pin probe (read-only, logs only) ──
-        // When a lua app has a non-public branch selected (Rimworld "unstable"),
-        // Steam's resolver reverts it to public after the fake-license PICS refresh
-        // (branches/<beta>/buildid==0 fallback). The planned fix pins the beta
-        // branch's manifest gid from appinfo. This probe verifies, WITHOUT patching,
-        // that we can (a) read the live selection from pUserConfig and (b) still
-        // read the beta gid from appinfo on the pass that reverts to public. If
-        // [betadiag] shows the real unstable gid here, the pin will work. Remove
-        // this block once the auto-pin lands.
-        if (AppId != 0 && pDepotInfo && pDepotInfo->m_Size &&
-            LuaConfig::HasDepot(AppId, false))
-        {
-            std::string betaKey = Hooks_KeyValues::FindKeyString(
-                reinterpret_cast<KeyValues*>(pUserConfig), "BetaKey");
-            LOG_MANIFEST_INFO("[betadiag] app {} selected branch='{}' depots={}",
-                AppId, betaKey, pDepotInfo->m_Size);
-            if (!betaKey.empty() && betaKey != "public") {
-                for (uint32 i = 0; i < pDepotInfo->m_Size; ++i) {
-                    const DepotEntry& e = pDepotInfo->m_Memory.m_pMemory[i];
-                    std::string gidPath =
-                        std::format("depots/{}/manifests/{}/gid", e.DepotId, betaKey);
-                    std::string betaGid = Hooks_Misc::GetAppInfoString(AppId, gidPath.c_str());
-                    LOG_MANIFEST_INFO("[betadiag]   depot {} steam_gid={} {}_gid='{}'",
-                        e.DepotId, e.ManifestGid, betaKey, betaGid);
-                }
-            }
-        }
 
         const auto& overrides = LuaConfig::GetManifestOverrides();
 
