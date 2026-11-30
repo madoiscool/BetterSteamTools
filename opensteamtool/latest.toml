@@ -1,3 +1,3 @@
-version = "v1.0.9"
-path    = "opensteamtool/v1.0.9/OpenSteamTool.dll"
-sha256  = "705b31dc1c0335f5519bcb938ed589ba6909f3aab6b7b89495c1569a951210d5"
+version = "v1.1.0"
+path    = "opensteamtool/v1.1.0/OpenSteamTool.dll"
+sha256  = "e975be5c94b68b2ccc06eb3f9c099731ec3aaba4aefc4f437c23917031725046"
