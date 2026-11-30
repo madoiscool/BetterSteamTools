@@ -3,6 +3,7 @@
 #include "Utils/Config/Config.h"
 #include "Utils/Config/ConfigFileWatcher.h"
 #include "Utils/Config/LuaFileWatcher.h"
+#include "Utils/FamilySharing/PresenceFilter.h"
 #include "Utils/CloudRedirect/CloudRedirectHost.h"
 #include "Utils/SteamMetadata/IPCLoader.h"
 #include "Utils/SteamMetadata/ManifestDonor.h"
@@ -64,6 +65,10 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
     Config::Load(ConfigPath);
     Log::InitModules();
     Log::InstallPlatformLogSink();
+    const auto familySettings = Config::GetFamilySharingSettings();
+    LOG_INFO("FamilySharing: startup experimental_presence_filter={} all_lua_apps={} all_family_apps={} configured_appids={}",
+             familySettings.experimentalPresenceFilter, familySettings.allLuaApps,
+             familySettings.allFamilyApps, familySettings.appIds.size());
     SteamDiagnostics::Initialize(SteamclientPath, SteamUIPath);
 
     // Load pattern files for steamclient64.dll and steamui.dll.
@@ -80,6 +85,19 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
         LuaConfig::MergeWatchDirs(Config::GetLuaPaths(), std::string(LuaDir));
     for (const auto& dir : watchDirs)
         LuaConfig::ParseDirectory(dir);
+
+    const auto luaIds = LuaConfig::GetAllDepotIds();
+    const auto familyTargets = FamilySharing::SelectTargets(
+        familySettings.experimentalPresenceFilter, familySettings.appIds,
+        FamilySharing::AppIds(luaIds.begin(), luaIds.end()),
+        FamilySharing::ObservedFamilyApps().Snapshot(), familySettings.allLuaApps, familySettings.allFamilyApps);
+    LOG_INFO("FamilySharing: startup loaded_lua_ids={} selected_ids={} (native family IDs are discovered by ownership queries)",
+             luaIds.size(), familyTargets.size());
+    for (AppId_t appId : familyTargets) {
+        LOG_INFO("FamilySharing: startup appid={} lua_present={} locally_marked_owned={} selected_for_filter={}",
+                 appId, LuaConfig::HasDepot(appId, false), LuaConfig::IsOwned(appId),
+                 familyTargets.contains(appId));
+    }
 
     LuaFileWatcher::Start(watchDirs);
     ConfigFileWatcher::Start(ConfigPath, LuaDir);
