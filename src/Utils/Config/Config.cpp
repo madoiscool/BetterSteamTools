@@ -19,6 +19,7 @@ namespace {
         std::vector<std::string> remoteUrlTemplates;
         bool statsEnableApi = true;
         bool updateEnabled = true;
+        FamilySharingSettings familySharing;
         DonateSettings donate;
         std::vector<InjectDll> injectDlls;
         CloudSettings cloud;
@@ -56,6 +57,7 @@ namespace {
         remoteUrlTemplates     = snapshot.remoteUrlTemplates;
         statsEnableApi         = snapshot.statsEnableApi;
         updateEnabled          = snapshot.updateEnabled;
+        familySharing          = snapshot.familySharing;
         donate                 = snapshot.donate;
         injectDlls             = snapshot.injectDlls;
         cloudEnabled           = snapshot.cloud.enabled;
@@ -76,6 +78,10 @@ namespace {
         ApplySnapshot(snapshot);
         g_loadedOnce = true;
         result.applied = true;
+        LOG_INFO("FamilySharing: experimental_presence_filter={} all_lua_apps={} all_family_apps={} configured_appids={}",
+                 snapshot.familySharing.experimentalPresenceFilter,
+                 snapshot.familySharing.allLuaApps, snapshot.familySharing.allFamilyApps,
+                 snapshot.familySharing.appIds.size());
         return result;
     }
 
@@ -160,6 +166,28 @@ namespace {
             if (auto update = tbl["update"].as_table()) {
                 if (auto val = (*update)["enabled"].value<bool>()) {
                     snapshot.updateEnabled = *val;
+                }
+            }
+
+            // [family_sharing]
+            if (auto family = tbl["family_sharing"].as_table()) {
+                auto readFlag = [&](const char* key) {
+                    const auto* flag = (*family)[key].as_boolean();
+                    return flag && flag->get();
+                };
+                snapshot.familySharing.experimentalPresenceFilter = readFlag("experimental_presence_filter");
+                snapshot.familySharing.allLuaApps = readFlag("all_lua_apps");
+                snapshot.familySharing.allFamilyApps = readFlag("all_family_apps");
+                if (auto ids = (*family)["appids"].as_array()) {
+                    for (const auto& id : *ids) {
+                        const auto* integer = id.as_integer();
+                        if (integer && integer->get() > 0 && integer->get() <= 0xFFFFFF &&
+                            integer->get() != 480) {
+                            snapshot.familySharing.appIds.insert(static_cast<AppId_t>(integer->get()));
+                        } else {
+                            LOG_WARN("[family_sharing] ignoring invalid or reserved AppID");
+                        }
+                    }
                 }
             }
 
@@ -297,6 +325,11 @@ namespace {
     bool GetUpdateEnabled() {
         std::lock_guard lock(g_mutex);
         return updateEnabled;
+    }
+
+    FamilySharingSettings GetFamilySharingSettings() {
+        std::lock_guard lock(g_mutex);
+        return familySharing;
     }
 
     CloudSettings GetCloudSettings() {
