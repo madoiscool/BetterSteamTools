@@ -215,4 +215,19 @@ namespace Hooks_Misc {
         return name;
     }
 
+    // ── Arbitrary appinfo string read ────────────────────────────
+    std::string GetAppInfoString(AppId_t appId, const char* keyPath)
+    {
+        if (!keyPath || !CAPTURE_READY(GetAppDataFromAppInfo)) return {};
+        char buf[256] = {};
+        // GetAppDataFromAppInfo splits keyPath at the first '/', maps the section,
+        // then resolves the rest with KeyValues::FindKey (walks '/'-separated
+        // subkeys) — so paths like "depots/<id>/manifests/<branch>/gid" work.
+        // Returns strlen+1 on success, -1 on miss.
+        int64 len = oGetAppDataFromAppInfo(g_pCAppInfoCache, appId, keyPath,
+            reinterpret_cast<uint8*>(buf), sizeof(buf));
+        if (len > 1) return std::string(buf, static_cast<size_t>(len - 1));
+        return {};
+    }
+
 }

@@ -4,7 +4,10 @@
 #include "dllmain.h"
 #include "steam_messages.pb.h"
 #include "Utils/HookSupport/VehCommon.h"
+#include <chrono>
 #include <mutex>
+#include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -53,6 +56,21 @@ namespace
     std::mutex g_removalMutex;
     std::vector<AppId_t> g_pendingRemovals;
     std::unordered_set<AppId_t> g_removedAppIds;
+
+    // ── Depot-config re-eval (instant-complete self-heal) ──────────────────────
+    // When BuildDepotDependency hands Steam an unusable config (empty or all
+    // zero-gid), its guard fails the call and queues the app here. On the UI
+    // thread we fire MarkAppChange(AppInfoOrConfig) so Steam rebuilds the config
+    // once appinfo has settled — automating the manual "retry download" that
+    // fixes it. Throttled + capped so a persistently-unbuildable app (manifest
+    // genuinely missing) can't spin forever; it then just stays uninstalled, the
+    // same as today's fallback.
+    std::mutex                        g_reevalMutex;
+    std::set<AppId_t>                 g_pendingReeval;
+    std::unordered_map<AppId_t, int>  g_reevalAttempts;
+    std::chrono::steady_clock::time_point g_lastReeval{};
+    constexpr int  kMaxReeval      = 8;
+    constexpr auto kReevalInterval = std::chrono::seconds(3);
 
     // A full rebuild never lists removed_appid for apps still in the map
     // so re-assert our set after the snapshot is built.
@@ -103,6 +121,36 @@ namespace
                 
                 oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AppInfoOrConfig);
             }
+
+            // Self-heal: re-eval apps whose depot config came back unusable.
+            // Throttled so each MarkAppChange has a few seconds to let appinfo
+            // settle before the guard can re-queue the app.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - g_lastReeval >= kReevalInterval)
+            {
+                std::vector<AppId_t> reeval;
+                {
+                    std::lock_guard<std::mutex> lock(g_reevalMutex);
+                    for (AppId_t appId : g_pendingReeval)
+                        if (g_reevalAttempts[appId] < kMaxReeval)
+                            reeval.push_back(appId);
+                    // Clear the queue; a still-bad app is re-queued by the guard,
+                    // a capped-out one is intentionally dropped.
+                    g_pendingReeval.clear();
+                }
+                for (AppId_t appId : reeval)
+                {
+                    int n;
+                    {
+                        std::lock_guard<std::mutex> lock(g_reevalMutex);
+                        n = ++g_reevalAttempts[appId];
+                    }
+                    oMarkAppChange(g_pAppChangeSource, appId, EAppChangeFlags::AppInfoOrConfig);
+                    LOG_STEAMUI_DEBUG("[reeval] MarkAppChange app {} (attempt {}/{})",
+                                      appId, n, kMaxReeval);
+                }
+                if (!reeval.empty()) g_lastReeval = now;
+            }
         }
         return oCSteamUIAppControllerRunFrame(pController);
     }
@@ -144,6 +192,12 @@ namespace Hooks_SteamUI
         std::lock_guard<std::mutex> lock(g_removalMutex);
         std::erase(g_pendingRemovals, appId);
         g_removedAppIds.erase(appId);
+    }
+
+    void QueueReeval(AppId_t appId)
+    {
+        std::lock_guard<std::mutex> lock(g_reevalMutex);
+        g_pendingReeval.insert(appId);
     }
 
     size_t ActiveDownloadCount()
