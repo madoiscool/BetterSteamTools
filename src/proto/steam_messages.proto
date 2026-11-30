@@ -117,7 +117,8 @@ message CMsgClientPICSProductInfoRequest {
 }
 
 // ============================================================
-// CFamilyGroupsClient_NotifyRunningApps_Notification  (eMsg 147 target_job_name)
+// CFamilyGroupsClient_NotifyRunningApps_Notification  (eMsg 146 target_job_name;
+// legacy 147 dispatch remains supported)
 // ============================================================
 message CFamilyGroupsClient_NotifyRunningApps_Notification {
 	message PlayingMember {
