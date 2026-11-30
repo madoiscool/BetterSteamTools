@@ -89,6 +89,15 @@ enable_api = true
 # DLL loads on the next Steam launch. Set to false to disable the check entirely.
 enabled = true
 
+[family_sharing]
+# Experimental outbound GamesPlayed filter. Off by default. Choose a dynamic
+# scope, an explicit list, or both. Native family detection also works without Lua.
+# Configure before launching the game. See docs/family-sharing-experiment.txt.
+experimental_presence_filter = false
+all_lua_apps = false
+all_family_apps = false
+appids = []
+
 # Additional Lua config directories (optional).
 # Files are loaded after the default <Steam>/config/stplug-in folder.
 # The default folder is always loaded last so user files take priority.
