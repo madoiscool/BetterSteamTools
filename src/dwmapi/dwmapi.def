@@ -1,0 +1,11 @@
+LIBRARY dwmapi
+EXPORTS
+    DwmSetWindowAttribute
+    DwmGetWindowAttribute
+    DwmExtendFrameIntoClientArea
+    DwmEnableBlurBehindWindow
+    DwmIsCompositionEnabled
+    DwmFlush
+    DwmGetColorizationColor
+    DwmDefWindowProc
+    DwmEnableComposition
