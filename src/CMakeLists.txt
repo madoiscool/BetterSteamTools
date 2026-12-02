@@ -109,6 +109,7 @@ add_library(OpenSteamTool SHARED
     Utils/Config/ConfigFileWatcher.cpp
     Utils/Config/LuaConfig.cpp
     Utils/Config/LuaFileWatcher.cpp
+    Utils/FamilySharing/PresenceFilter.cpp
     Utils/CloudRedirect/CloudRedirectHost.cpp
     Utils/Achievements/LocalAchievements.cpp
     Utils/HookSupport/VehCommon.cpp
@@ -233,3 +234,36 @@ add_library(xinput1_4 SHARED
     xinput1_4/xinput1_4.cpp
     xinput1_4/xinput1_4.def
 )
+
+option(OST_BUILD_TESTS "Build packet regression tests" OFF)
+if(OST_BUILD_TESTS)
+    enable_testing()
+    add_executable(family_sharing_tests
+        ../tests/FamilySharingTests.cpp
+        Utils/FamilySharing/PresenceFilter.cpp
+        "${PROTO_GEN_DIR}/steam_messages.pb.cc"
+    )
+    target_include_directories(family_sharing_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}/generated/$<CONFIG>
+    )
+    target_link_libraries(family_sharing_tests PRIVATE
+        $<$<CONFIG:Debug>:libprotobuf>
+        $<$<CONFIG:Release>:libprotobuf-lite>
+    )
+    # The DLL owns protobuf generation; avoid two concurrent MSBuild targets
+    # running protoc against the same per-config output files.
+    add_dependencies(family_sharing_tests OpenSteamTool)
+    add_test(NAME family_sharing_packets COMMAND family_sharing_tests)
+
+    add_executable(family_sharing_config_tests
+        ../tests/FamilySharingConfigTests.cpp
+        Utils/Config/Config.cpp
+    )
+    target_include_directories(family_sharing_config_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR}/generated
+    )
+    target_link_libraries(family_sharing_config_tests PRIVATE tomlplusplus::tomlplusplus)
+    add_test(NAME family_sharing_config COMMAND family_sharing_config_tests)
+endif()

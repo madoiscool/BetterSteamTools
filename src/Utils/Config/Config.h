@@ -36,6 +36,13 @@ namespace Config {
         bool luaPathsChanged = false;
     };
 
+    struct FamilySharingSettings {
+        bool experimentalPresenceFilter = false;
+        bool allLuaApps = false;
+        bool allFamilyApps = false;
+        std::unordered_set<AppId_t> appIds;
+    };
+
     LoadResult Load(const std::string& configPath);
 
     ManifestTimeouts GetManifestTimeouts();
@@ -46,6 +53,7 @@ namespace Config {
     CloudSettings GetCloudSettings();
     bool GetStatsEnableApi();
     bool GetUpdateEnabled();
+    FamilySharingSettings GetFamilySharingSettings();
 
     // [donate] — contribute manifest request codes for depots this account owns.
     struct DonateSettings {
@@ -82,6 +90,9 @@ namespace Config {
 
     // [update] - self-update check on startup (staged for next Steam launch).
     inline bool updateEnabled = true;
+
+    // [family_sharing] — opt-in packet experiment with explicit or dynamic scope.
+    inline FamilySharingSettings familySharing;
 
     // [donate] - mint manifest request codes on request for depots this account
     // owns. Codes are bound to (depot, manifest) and rotate within minutes, so

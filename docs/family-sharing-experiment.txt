@@ -1,0 +1,132 @@
+Experimental family presence filter
+==================================
+
+Status: a code experiment, NOT a verified restoration of Steam Family Sharing.
+Experiment2 received 9406 followed by 757 during a user-reported concurrent
+launch. Its filter had been disabled by the local owned heuristic. Experiment3
+fixed that selection defect and passed one ten-minute Pizza Tower observation
+with concurrent play reported by the user. Experiment4 adds automatic scopes;
+this broader behavior has not been validated across all games.
+Passing packet tests or building the DLL does not establish server acceptance.
+
+Hypothesis
+----------
+The removed implementation modified incoming stop/lock messages after Steam
+had already observed a running game. This experiment instead removes selected
+games from outbound CMsgClientGamesPlayed (742/5410). If those reports are what
+creates the conflicting server-side family lease, withholding them may avoid
+that trigger. The repository does not contain Valve's server implementation,
+so that causal link remains a hypothesis.
+
+Implementation
+--------------
+- Revision experiment2 handles NotifyRunningApps as a ServiceMethod (146)
+  notification, in addition to the legacy response path (147). The first
+  experimental build only dispatched 147, leaving real 146 notifications
+  untouched. Unrelated 146 notifications never enter RPC response handlers.
+- Revision experiment3 keeps explicitly selected Lua AppIDs eligible even if
+  MarkOwned later classifies them as owned. That local package-count heuristic
+  is not proof of actual license ownership and disabled experiment2's filter.
+- Revision experiment4 can select all loaded Lua IDs and/or games Steam's native
+  CheckAppOwnership identifies as borrowed/family-shared, before Lua overrides.
+  The native family set updates on ownership queries and clears at logoff. It
+  is discovered as Steam examines apps, not from a fixed catalog or Lua filenames.
+- Explicit AppIDs remain supported and must be present in Lua or the observed
+  native family set. Other ownership behavior is unchanged.
+- Remove those entries from outgoing GamesPlayed; preserve the remaining
+  entries, their order, message metadata and unknown protobuf fields.
+- Send the resulting message even if no games remain. Dropping the whole frame
+  would leave a previous game announcement active at the server.
+- Withhold rich-presence uploads only when the protobuf header explicitly
+  routes them to a selected eligible AppID. Unrouted uploads pass through.
+- For selected apps, clear incoming family lock state and remove app-specific
+  stop instructions. Unrelated apps and unscoped stop instructions pass through.
+- Keep the real local AppID and the existing ticket/IPC paths. In particular,
+  this mode does not turn the game into AppID 480 or change the game executable.
+- Never suppress ClientLoggedOff (757), reconnect artificially, or block a
+  server-side socket close. A 757 is still a failure of this experiment.
+
+Configuration
+-------------
+For automatic scope, add the following to <Steam>/opensteamtool.toml:
+
+    [family_sharing]
+    experimental_presence_filter = true
+    all_lua_apps = true
+    all_family_apps = true
+    appids = []
+
+all_lua_apps selects games present in loaded Lua config. all_family_apps also
+selects games that native Steam ownership identifies as borrowed/family-shared,
+without requiring a Lua. Each flag defaults to false. These sets are recomputed
+when a message is processed, so new/removed Lua IDs and new ownership observations
+are used without maintaining an AppID list. A game absent from both sets is
+never selected. This mode does not create an entitlement to an unrelated game.
+
+For a manual list, set both automatic flags to false and use appids = [12345].
+An empty list with both automatic flags false filters nothing.
+AppID 0, AppID 480, non-integer IDs, negative IDs
+and IDs outside the plain CGameID AppID range (1..16777215) are ignored. The
+default is false. Explicitly selected Lua AppIDs remain eligible regardless of
+the existing ownership hook's heuristic. This also applies if a selected game
+really is owned. Disable the relevant automatic scope to return to a manual list.
+
+Configure while no affected game is running, then restart Steam for a clean
+initial announcement and family state. The file hot-reloads, but changing this
+mode while a game is running does not immediately reconcile the CM's prior
+state: a GamesPlayed message may not be sent until the next launch/exit.
+
+Use the Debug build to obtain logs. This experimental build is compiled with
+OST_ENABLE_UPDATER=OFF so the normal updater cannot replace it on the next
+launch. It is not installed automatically.
+
+Expected tradeoffs and remaining enforcement
+-------------------------------------------
+Friends may not see the real running game; online presence, join links and
+playtime reporting can differ. The existing self-presence injection can still
+make the local client show the game, which is not evidence of server acceptance.
+Matchmaking, networking certificates, game servers, Denuvo, ownership tickets
+and other Steam APIs may independently enforce the actual license. This mode
+does not create an extra authorized copy and does not promise multiplayer,
+Remote Play or authentic server-side Steam Family Sharing.
+
+Validation and failure criteria
+------------------------------
+The regression executable tests synthetic protobuf messages: mixed game lists,
+empty-list sends, unrelated ownership metadata, non-Steam IDs, AppID 480,
+unknown fields, scoped locks/stops, global stops, routed presence and
+idempotence. These are packet tests, not live service tests.
+
+    cmake -S src -B build -DOST_ENABLE_UPDATER=OFF -DOST_BUILD_TESTS=ON
+    cmake --build build --config Debug
+    ctest --test-dir build -C Debug --output-on-failure
+
+For a live test, use the same AppID, accounts and Steam version in a baseline
+with the option false and an experiment with the option true. Start with one
+available family copy, then test the concurrent-play case separately. Let both
+sessions run beyond the reported three-minute grace period (at least ten
+minutes is a useful first check), including a launch, exit and reconnect.
+
+In <Steam>/opensteamtool/netpacket.log, look for:
+    FamilySharing: received NotifyRunningApps via eMsg 146
+    FamilySharing: GamesPlayed entries N -> M (experiment)
+    FamilySharing: filtered NotifyRunningApps ...
+    FamilySharing: filtered SharedLibraryStopPlaying ...
+    ClientLoggedOff received; forwarding unchanged ...
+
+No filtered GamesPlayed log means this experiment has not engaged: check the
+scope flags, Lua loading, native ownership observations and startup diagnostics. A recurring
+9406/757, server socket close, invalid game session, failed matchmaking, or
+effects on an unrelated game's state falsify the useful outcome for that case.
+Log excerpts shared for diagnosis should exclude account IDs, tokens and
+ticket bytes; the broader Debug logs can contain them.
+
+Rollback
+--------
+Exit affected games, set experimental_presence_filter = false, then restart
+Steam. Restore the previous three DLLs if rolling back the entire build.
+
+The previous blanket ClearBody handler and logoff suppression are not restored.
+
+Protocol reference for notification versus response dispatch:
+https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/Handlers/SteamUnifiedMessages/SteamUnifiedMessages.cs

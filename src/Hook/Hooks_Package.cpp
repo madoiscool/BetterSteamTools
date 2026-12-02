@@ -3,6 +3,7 @@
 #include "Hooks_SteamUI.h"
 #include "dllmain.h"
 #include "Utils/HookSupport/VehCommon.h"
+#include "Utils/FamilySharing/PresenceFilter.h"
 #include <algorithm>
 #include <mutex>
 #include <string>
@@ -197,6 +198,17 @@ namespace {
         }
 
         bool result = oCheckAppOwnership(pObj, appId, pOwn);
+        // Never derive family membership from the synthetic Lua package or
+        // from ExistInPackageNums. Read only a successful native result.
+        const bool shared = result && pOwn && (pOwn->bBorrowed || pOwn->bFamilyShared);
+        if (FamilySharing::ObservedFamilyApps().Update(appId, shared)) {
+            const auto settings = Config::GetFamilySharingSettings();
+            if (settings.experimentalPresenceFilter && settings.allFamilyApps) {
+                const auto luaIds = LuaConfig::GetAllDepotIds();
+                LOG_PACKAGE_INFO("FamilySharing: native ownership appid={} family_shared={} lua_present={}",
+                                 appId, shared, std::find(luaIds.begin(), luaIds.end(), appId) != luaIds.end());
+            }
+        }
         TryInitFakeLicenseOnce();
         Hooks_Package::TryDumpOwnedDepots();
 

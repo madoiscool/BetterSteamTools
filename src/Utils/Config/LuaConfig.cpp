@@ -8,10 +8,12 @@
 #include <lua.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -31,6 +33,22 @@ namespace LuaConfig{
     std::unordered_map<uint64_t, ManifestOverride> ManifestOverrides{};
     std::unordered_map<AppId_t, uint64_t> StatSteamIdSet{};
     std::unordered_set<AppId_t> OwnedAppIdSet{};
+    // Publish immutable snapshots for network/package readers. Re-parsing a
+    // file/directory batch must not expose iterator invalidation or a temporary
+    // empty target list while UnloadFile and ParseFile are in progress.
+    static std::atomic<std::shared_ptr<const std::vector<AppId_t>>> g_loadedIds{
+        std::make_shared<const std::vector<AppId_t>>()};
+    static thread_local unsigned g_publishDepth = 0;
+    struct PublishLoadedIdsOnExit {
+        PublishLoadedIdsOnExit() { ++g_publishDepth; }
+        ~PublishLoadedIdsOnExit() {
+            if (--g_publishDepth != 0) return;
+            auto ids = std::make_shared<std::vector<AppId_t>>();
+            ids->reserve(DepotKeySet.size());
+            for (const auto& [id, _] : DepotKeySet) ids->push_back(id);
+            g_loadedIds.store(std::move(ids));
+        }
+    };
     // Process exe name (lowercase) → appid; populated by addprocess() in Lua config.
     std::unordered_map<std::string, AppId_t> ProcessNameAppIdMap{};
     // App IDs that should bypass ProtectionScan and be treated as Denuvo games.
@@ -568,11 +586,7 @@ namespace LuaConfig{
     }
 
     std::vector<AppId_t> GetAllDepotIds() {
-        std::vector<AppId_t> DepotIds;
-        for (const auto& pair : DepotKeySet) {
-            DepotIds.push_back(pair.first);
-        }
-        return DepotIds;
+        return *g_loadedIds.load();
     }
 
     std::vector<uint8> GetDecryptionKey(AppId_t DepotId) {
@@ -726,6 +740,7 @@ namespace LuaConfig{
 
     // ── per-file unload ────────────────────────────────────────
     void UnloadFile(const std::string& filePath) {
+        PublishLoadedIdsOnExit publish;
         auto depotsIt = g_fileDepots.find(filePath);
         auto manifestIt = g_fileManifestOverrides.find(filePath);
         if (depotsIt == g_fileDepots.end() && manifestIt == g_fileManifestOverrides.end()) return;
@@ -797,6 +812,7 @@ namespace LuaConfig{
     // ── single-file parser ──────────────────────────────────────
     void ParseFile(const std::string& filePath) {
         if (!Initialize()) return;
+        PublishLoadedIdsOnExit publish;
 
         // Remove old entries from this file before re-parsing.
         UnloadFile(filePath);
@@ -924,6 +940,7 @@ namespace LuaConfig{
 
     void ReloadDirectories(const std::vector<std::string>& directories, bool clearPendingAdditions) {
         if (!Initialize()) return;
+        PublishLoadedIdsOnExit publish;
 
         std::unordered_set<std::string> activeFiles;
         std::vector<std::string> orderedFiles;
