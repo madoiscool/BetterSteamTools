@@ -9,6 +9,7 @@
 #include "Utils/SteamMetadata/PatternLoader.h"
 #include "Utils/SteamMetadata/SteamDiagnostics.h"
 #include "Utils/Tokeer/TokeerBridge.h"
+#include "Utils/Update/ProxyHeal.h"
 #ifdef OST_ENABLE_UPDATER
 #include "Utils/Update/AppUpdater.h"
 #endif
@@ -62,6 +63,14 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
     }
 
     Config::Load(ConfigPath);
+
+    // Self-heal the dwmapi hijack proxy: if the on-disk <Steam>\dwmapi.dll is
+    // missing or stale (e.g. the old same-name-forwarder build that breaks beta
+    // SteamUI), replace it with the fixed copy embedded in this DLL. Runs
+    // unconditionally — a broken proxy stops Steam launching, which no build wants,
+    // and it's a local filesystem op with no network (unlike the self-updater).
+    ProxyHeal::EnsureDwmapiProxy(SteamInstallPath);
+
     Log::InitModules();
     Log::InstallPlatformLogSink();
     SteamDiagnostics::Initialize(SteamclientPath, SteamUIPath);
