@@ -683,7 +683,7 @@ namespace Hooks_NetPacket_UserStats {
         CPlayer_GetGameAchievements_Request req;
         if (!req.ParseFromArray(pBody, cbBody) || !req.has_appid()) return;
         const AppId_t appId = req.appid();
-        if (!LuaConfig::HasDepot(appId)) return;
+        if (!LuaConfig::HasDepot(appId, false)) return;
         CMsgProtoBufHeader hdr;
         if (hdr.ParseFromArray(pHdr, cbHdr) && hdr.has_jobid_source()) {
             g_JobIdToAppId[hdr.jobid_source()] = appId;
@@ -697,7 +697,7 @@ namespace Hooks_NetPacket_UserStats {
         CPlayer_GetUserAchievements_Request req;
         if (!req.ParseFromArray(pBody, cbBody) || !req.has_appid()) return;
         const AppId_t appId = req.appid();
-        if (!LuaConfig::HasDepot(appId)) return;
+        if (!LuaConfig::HasDepot(appId, false)) return;
         if (req.has_steamid())
             g_UserAchAccount[appId] = static_cast<AccountID_t>(req.steamid() & 0xFFFFFFFFull);
         CMsgProtoBufHeader hdr;
@@ -761,7 +761,7 @@ namespace Hooks_NetPacket_UserStats {
         if (it == g_JobIdToAppId.end()) return;
         const AppId_t appId = it->second;
         g_JobIdToAppId.erase(it);
-        if (!LuaConfig::HasDepot(appId)) return;
+        if (!LuaConfig::HasDepot(appId, false)) return;
 
         // Header: force eresult OK so the client doesn't treat the game as denied.
         hdr.set_eresult(static_cast<int32_t>(k_EResultOK));
