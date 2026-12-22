@@ -1220,6 +1220,42 @@ namespace Hooks_NetPacket_ManifestProbe {
         return true;
     }
 
+    // Ask for the server time just to get a packet back. Queued replies only go
+    // out on the next inbound packet and an idle connection may not get one.
+    bool RequestInbound()
+    {
+        std::vector<uint8> hdrTemplate;
+        void*       ws    = nullptr;
+        SendFrameFn send  = nullptr;
+        uint64      jobId = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_Mutex);
+            if (!g_pWebSocket || !g_sendFrame || g_HdrTemplate.empty()) return false;
+            hdrTemplate = g_HdrTemplate;
+            ws          = g_pWebSocket;
+            send        = g_sendFrame;
+            jobId       = ++g_NextJobId;
+        }
+
+        CMsgProtoBufHeader hdr;
+        if (!hdr.ParseFromArray(hdrTemplate.data(), static_cast<int>(hdrTemplate.size())))
+            return false;
+        hdr.set_target_job_name("TwoFactor.QueryTime#1");
+        hdr.set_jobid_source(jobId);
+        hdr.clear_jobid_target();
+
+        const uint32 cbHdr = static_cast<uint32>(hdr.ByteSizeLong());
+        std::vector<uint8> frame(sizeof(MsgHdr) + cbHdr);
+        auto* mhdr = reinterpret_cast<MsgHdr*>(frame.data());
+        mhdr->eMsg = static_cast<EMsg>(
+            static_cast<uint32>(k_EMsgServiceMethodCallFromClient) | kMsgHdrProtoFlag);
+        mhdr->headerLength = cbHdr;
+        if (!hdr.SerializeToArray(frame.data() + sizeof(MsgHdr), cbHdr)) return false;
+
+        return send(ws, k_eWebSocketOpCode_Binary,
+                    frame.data(), static_cast<uint32>(frame.size()));
+    }
+
 } // namespace Hooks_NetPacket_ManifestProbe
 
 
@@ -1997,6 +2033,11 @@ namespace Hooks_NetPacket_LegacyKey {
 
     std::mutex                     g_queueMutex;
     std::deque<std::vector<uint8>> g_pending;   // ready-to-inject 785 struct frames
+    std::chrono::steady_clock::time_point g_lastNudge{};
+
+    // Steam asks once per DLC, all at the same time.
+    constexpr size_t kMaxPending    = 2048;
+    constexpr auto   kNudgeInterval = std::chrono::seconds(2);
 
     // Returns true when we answered the request locally — the caller must then
     // suppress the outbound frame.
@@ -2041,8 +2082,20 @@ namespace Hooks_NetPacket_LegacyKey {
 
         {
             std::lock_guard lk(g_queueMutex);
-            if (g_pending.size() < 64)
-                g_pending.push_back(std::move(pkt));
+            if (g_pending.size() >= kMaxPending) return false;
+
+            // Make sure a packet comes in to deliver this, otherwise Steam sits
+            // on "Updating product key". If we can't, let the real request out.
+            const auto now = std::chrono::steady_clock::now();
+            if (g_pending.empty() || now - g_lastNudge > kNudgeInterval) {
+                if (!Hooks_NetPacket_ManifestProbe::RequestInbound()) {
+                    LOG_NETPACKET_WARN("LegacyKey: app={} could not request an inbound "
+                                       "packet, passing through", appId);
+                    return false;
+                }
+                g_lastNudge = now;
+            }
+            g_pending.push_back(std::move(pkt));
         }
         LOG_NETPACKET_DEBUG("LegacyKey: app={} answered locally ({} bytes, key '{}')",
                             appId, total, *key);
