@@ -4,6 +4,7 @@
 
 #include <toml++/toml.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 
@@ -22,6 +23,13 @@ namespace {
         DonateSettings donate;
         std::vector<InjectDll> injectDlls;
         CloudSettings cloud;
+        std::unordered_map<AppId_t, AppId_t> fakeAppIds;
+        std::unordered_map<AppId_t, std::string> gameTitles;
+        bool serverBrowserRelay = false;
+        bool netfixAutoInject = true;
+        bool netfixClientCertPatch = true;
+        size_t serverBrowserAppIdOffset = 0x90;
+        std::string serverBrowserRttiName = ".?AVCSteamMatchMakingServers@@";
     };
 
     std::mutex g_mutex;
@@ -60,6 +68,13 @@ namespace {
         injectDlls             = snapshot.injectDlls;
         cloudEnabled           = snapshot.cloud.enabled;
         cloudLibrary           = snapshot.cloud.library;
+        fakeAppIds             = snapshot.fakeAppIds;
+        gameTitles             = snapshot.gameTitles;
+        serverBrowserRelay     = snapshot.serverBrowserRelay;
+        netfixAutoInject       = snapshot.netfixAutoInject;
+        netfixClientCertPatch  = snapshot.netfixClientCertPatch;
+        serverBrowserAppIdOffset = snapshot.serverBrowserAppIdOffset;
+        serverBrowserRttiName  = snapshot.serverBrowserRttiName;
     }
 
     void ApplyManifestProvider(const std::string& provider) {
@@ -223,6 +238,53 @@ namespace {
                     snapshot.cloud.library = *val;
             }
 
+            // [network.fake_app_ids] — map of real appid (quoted-int key) to relay
+            // appid; key "0" is the wildcard default. Docs in the example toml.
+            if (auto network = tbl["network"].as_table()) {
+                if (auto fake = (*network)["fake_app_ids"].as_table()) {
+                    for (auto&& [key, node] : *fake) {
+                        auto val = node.value<int64_t>();
+                        if (!val || *val <= 0) continue;
+
+                        const std::string ks(key.str());
+                        char* end = nullptr;
+                        const unsigned long real = std::strtoul(ks.c_str(), &end, 10);
+
+                        if (!ks.empty() && end && *end == '\0') {
+                            snapshot.fakeAppIds[static_cast<AppId_t>(real)] =
+                                static_cast<AppId_t>(*val);
+                        }
+                    }
+                }
+
+                // [network.game_titles] — SLSsteam GameTitles parity: override the
+                // name friends see for a relayed game (quoted-int appid -> title).
+                if (auto titles = (*network)["game_titles"].as_table()) {
+                    for (auto&& [key, node] : *titles) {
+                        auto val = node.value<std::string>();
+                        if (!val || val->empty()) continue;
+
+                        const std::string ks(key.str());
+                        char* end = nullptr;
+                        const unsigned long real = std::strtoul(ks.c_str(), &end, 10);
+
+                        if (!ks.empty() && end && *end == '\0')
+                            snapshot.gameTitles[static_cast<AppId_t>(real)] = *val;
+                    }
+                }
+    
+                if (auto v = (*network)["server_browser_relay"].value<bool>())
+                    snapshot.serverBrowserRelay = *v;
+                if (auto v = (*network)["netfix_auto_inject"].value<bool>())
+                    snapshot.netfixAutoInject = *v;
+                if (auto v = (*network)["netfix_client_cert_patch"].value<bool>())
+                    snapshot.netfixClientCertPatch = *v;
+                if (auto v = (*network)["server_browser_appid_offset"].value<int64_t>())
+                    if (*v >= 0) snapshot.serverBrowserAppIdOffset = static_cast<size_t>(*v);
+                if (auto v = (*network)["server_browser_rtti_name"].value<std::string>())
+                    if (!v->empty()) snapshot.serverBrowserRttiName = *v;
+            }
+
             ApplyManifestProvider(snapshot.manifestProvider);
             LoadResult result = ApplySnapshotLocked(snapshot);
             LOG_INFO("Config loaded: manifest.url={} log.level={} lua.paths={} stats.enable_api={} remote.url_templates={}",
@@ -305,6 +367,49 @@ namespace {
             cloudEnabled,
             cloudLibrary,
         };
+    }
+
+    AppId_t ResolveFakeAppId(AppId_t realAppId) {
+        std::lock_guard lock(g_mutex);
+
+        if (auto it = fakeAppIds.find(realAppId); it != fakeAppIds.end())
+            return it->second;
+        if (auto it = fakeAppIds.find(0); it != fakeAppIds.end())
+            return it->second;
+
+        return 480;  // kOnlineFixAppId (Spacewar) — historical default
+    }
+
+    std::string ResolveGameTitle(AppId_t realAppId) {
+        std::lock_guard lock(g_mutex);
+        if (auto it = gameTitles.find(realAppId); it != gameTitles.end())
+            return it->second;
+        return {};
+    }
+
+    bool GetServerBrowserRelay() {
+        std::lock_guard lock(g_mutex);
+        return serverBrowserRelay;
+    }
+
+    bool GetNetFixAutoInject() {
+        std::lock_guard lock(g_mutex);
+        return netfixAutoInject;
+    }
+
+    bool GetNetFixClientCertPatch() {
+        std::lock_guard lock(g_mutex);
+        return netfixClientCertPatch;
+    }
+
+    size_t GetServerBrowserAppIdOffset() {
+        std::lock_guard lock(g_mutex);
+        return serverBrowserAppIdOffset;
+    }
+
+    std::string GetServerBrowserRttiName() {
+        std::lock_guard lock(g_mutex);
+        return serverBrowserRttiName;
     }
 
 }

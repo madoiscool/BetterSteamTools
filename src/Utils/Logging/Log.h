@@ -13,6 +13,8 @@
 //   1. Add  OST_MOD(NewMod, "newmod")  in LogModules.def.
 //   2. Run CMake configure (the LOG_NEWMOD_* macros are auto-generated).
 
+#include <string>
+
 #ifdef OPENSTEAMTOOL_LOGGING_ENABLED
 
 #ifndef SPDLOG_ACTIVE_LEVEL
@@ -26,7 +28,10 @@
 #include <memory>
 
 namespace Log {
-    void Init(OSTPlatform::DynamicLibrary::ModuleHandle selfModule);
+    // baseName = main-log filename stem; the game-process injector passes "game-<pid>"
+    // so it doesn't collide with the Steam client's own main.log.
+    void Init(OSTPlatform::DynamicLibrary::ModuleHandle selfModule,
+              const std::string& baseName = "main");
     void InitModules();
     void ApplyConfigLevel();
 
@@ -54,7 +59,8 @@ namespace Log {
 #include "OSTPlatform/include/DynamicLibrary.h"
 
 namespace Log {
-    inline void Init(OSTPlatform::DynamicLibrary::ModuleHandle) {}
+    inline void Init(OSTPlatform::DynamicLibrary::ModuleHandle,
+                     const std::string& = "main") {}
     inline void InitModules() {}
     inline void ApplyConfigLevel() {}
     inline void InstallPlatformLogSink() {}

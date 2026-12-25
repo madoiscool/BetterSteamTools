@@ -98,12 +98,94 @@ namespace {
 
         CPipeClient* pipe = GetPipe(pServer, hSteamPipe);
         if (!pipe) return;
-        // set client PID 
         pipe->m_clientPID = handshake.pid();
 
         LOG_IPC_DEBUG("Received handshake from {},{}", pipe->DebugString(), handshake.DebugString());
         PipeManager::OnHandshake(pipe);
     }
+
+    // The interfaces whose frames carry the networking/matchmaking/cert appid
+    // (SLSsteam's shouldUseRealAppIdForInterface FALSE set). Under -netfix these
+    // report the relay appid; everything else (Utils, Apps, …) stays real.
+    static bool IsNetworkingInterface(EIPCInterface i) {
+        switch (i) {
+        case EIPCInterface::IClientUser:
+        case EIPCInterface::IClientGameServer:
+        case EIPCInterface::IClientFriends:
+        case EIPCInterface::IClientMatchmaking:
+        case EIPCInterface::IClientNetworking:
+        case EIPCInterface::IClientGameCoordinator:
+        case EIPCInterface::IClientGameServerStats:
+        case EIPCInterface::IClientNetworkingSocketsSerialized:
+        case EIPCInterface::IClientNetworkingUtilsSerialized:
+        case EIPCInterface::IClientGameServerPacketHandler:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    // -netfix (SLSsteam parity): the game pipe's stored appid reads as the relay
+    // appid, flipping to real only during a non-networking frame. The value lives
+    // in CSteamEngine's pipe map, so the off-thread SteamNetworkingSockets relay
+    // sees the relay appid too and the P2P socket lands in the peer's pool. RAII
+    // restores it on any exit.
+    struct NetFixScope {
+        bool    entered = false;      // ResolveAppId reports real this frame
+        bool    restoreFake = false;  // flipped to real for this frame
+        AppId_t fake = 0;
+
+        explicit NetFixScope(CUtlBuffer* pRead) {
+            if (!Hooks_Misc::IsNetFixActive()) return;
+            IPCMessages::IPCRequest request{pRead};
+            if (!request.ok() || request.command() != EIPCCommand::InterfaceCall) return;
+            IPCMessages::IPCInterfaceCall call{request.body()};
+            if (!call.ok()) return;
+
+            const AppId_t real = Hooks_Misc::NetFixRealAppId();
+            fake = Hooks_Misc::NetFixFakeAppId();
+            if (!real || !fake) return;
+
+            // Only the game pipe stores either value.
+            const AppId_t raw = Hooks_Misc::GetAppIDForCurrentPipeWrap();
+            if (raw != real && raw != fake) return;
+
+            Hooks_Misc::NetFixEnterFrame(real);
+            entered = true;
+
+            LOG_IPC_TRACE("netfix frame: iface={} raw={} (real={} relay={}) class={}",
+                          static_cast<int>(call.interfaceID()), raw, real, fake,
+                          IsNetworkingInterface(call.interfaceID()) ? "networking->relay"
+                                                                    : "other->real");
+
+            // Latch per real appid (not a bool) so a second -netfix game this
+            // session still logs its pin, and only once actually pinned.
+            static AppId_t s_loggedForAppId = 0;
+            if (IsNetworkingInterface(call.interfaceID())) {
+                if (call.interfaceID() == EIPCInterface::IClientNetworkingSocketsSerialized)
+                    Hooks_Misc::NetFixNotifySocketsUsed();
+            
+                if (raw != fake) {
+                    const bool ok = Hooks_Misc::NetFixSetPipeAppId(fake);
+
+                    if (s_loggedForAppId != real) {
+                        LOG_IPC_INFO("netfix: pinned game pipe {} -> {}: {} (now reads {})",
+                                     real, fake, ok ? "ok" : "FAILED (pipe not in map)",
+                                     Hooks_Misc::GetAppIDForCurrentPipeWrap());
+                                    
+                        if (ok) s_loggedForAppId = real;
+                    }
+                }
+            } else if (raw != real) {
+                restoreFake = Hooks_Misc::NetFixSetPipeAppId(real);
+            }
+        }
+
+        ~NetFixScope() {
+            if (restoreFake) Hooks_Misc::NetFixSetPipeAppId(fake);
+            if (entered)     Hooks_Misc::NetFixLeaveFrame();
+        }
+    };
 
     // Detect the first SteamNetworkingSockets call (interface 46) so GetAppID can
     // flip to 480 for P2P games. Skipped once already seen or when not in onlinefix.
@@ -120,22 +202,21 @@ namespace {
     HOOK_FUNC(IPCProcessMessage, bool,void* pServer, HSteamPipe hSteamPipe,
               CUtlBuffer* pRead, CUtlBuffer* pWrite)
     {
-        // handle handshake messages
         HandleHandshake(pServer, hSteamPipe, pRead);
         DetectNetworkingSockets(pRead);
 
-        IPCDispatch dispatch = ResolveDispatch(pServer, hSteamPipe, pRead);
-        // If we didn't find a handler for this message, just pass through to the original function.
-        if(!dispatch.enabled()) return oIPCProcessMessage(pServer, hSteamPipe, pRead, pWrite);
+        // -netfix: pin/flip the game pipe's stored appid around this frame.
+        NetFixScope netfix{pRead};
 
-        // If we did find a handler, run the pre-handler
+        IPCDispatch dispatch = ResolveDispatch(pServer, hSteamPipe, pRead);
+        if(!dispatch.enabled())
+            return oIPCProcessMessage(pServer, hSteamPipe, pRead, pWrite);
+
         if (dispatch.handler->pre)
             dispatch.handler->pre(dispatch.pipe, pRead, pWrite);
 
-        // Then call the original function to let steamclient process the message as normal.
+        // Run the original, then let the post-handler modify the response.
         bool result = oIPCProcessMessage(pServer, hSteamPipe, pRead, pWrite);
-
-        // Ultimately the post-handler can choose to modify the response.
         if (result && dispatch.handler->post)
             dispatch.handler->post(dispatch.pipe, pRead, pWrite);
 

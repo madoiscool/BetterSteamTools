@@ -73,7 +73,8 @@ namespace {
 
 namespace Log {
 
-    void Init(OSTPlatform::DynamicLibrary::ModuleHandle selfModule) {
+    void Init(OSTPlatform::DynamicLibrary::ModuleHandle selfModule,
+              const std::string& baseName) {
         bool expected = false;
         if (!g_mainReady.compare_exchange_strong(expected, true)) return;
 
@@ -82,7 +83,7 @@ namespace Log {
             if (dir.empty()) dir = ".";
             auto logDir = (dir / "opensteamtool").string();
             std::filesystem::create_directories(logDir);
-            Main = MakeLogger(logDir, "main");
+            Main = MakeLogger(logDir, baseName);
             Main->set_level(spdlog::level::trace);  // early boot: log everything
             LOG_INFO("Log initialised at {}", logDir);
         } catch (const std::exception&) {

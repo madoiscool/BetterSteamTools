@@ -59,6 +59,9 @@ namespace {
     uint32 g_cbSendNewBody = 0;
     bool   g_NeedReplaceSend = false;
     bool   g_SuppressSend    = false;   // drop the outbound frame entirely (cloud RPC answered locally)
+    uint8  g_SendNewHdr[kMaxHdrSize];   // rewritten proto header (e.g. rich-presence routing_appid -> relay)
+    uint32 g_cbSendNewHdr = 0;
+    bool   g_NeedReplaceSendHdr = false;
     uint8  g_SendPacketPool[kPacketPoolSize][kMaxPacketSize];
     int    g_SendPacketPoolIdx = 0;
 
@@ -72,12 +75,10 @@ namespace {
 
     // ── CNetPacket layout detection ────────────────────────────
     // The beta client shifted m_pubData/m_cubData by +8 (see Steam/NetPacket.h),
-    // so the offsets are identified from a live packet instead of compiled in.
-    //
-    // The bar is deliberately high. A failed probe costs one packet — it is
-    // passed through untouched and the next one is tried. A wrong latch costs a
-    // wild pointer write into a live Steam object from four call sites plus a
-    // corrupted refcount, so every additional check is worth its deferral.
+    // so the offsets are probed from a live packet rather than compiled in. The
+    // probe bar is deliberately high: a failed probe just passes one packet
+    // through, but a wrong latch means a wild pointer write into a live Steam
+    // object.
     constexpr uint32   kProbeMaxPacket   = 1u << 20;   // 1 MiB; NOT kMaxPacketSize — a
                                                        // large Multi must not fail the true candidate
     constexpr uint32   kProbeMaxHdrLen   = 8192;
@@ -251,12 +252,15 @@ namespace {
     }
 
     // ── Outgoing: assemble modified packet (ring-buffer pool) ────
-    inline uint8* ReplaceSendPacket(const uint8* pubData,
-                                    uint32 cbHdr, const uint8* pHdr,
-                                    const uint8* pNewBody, uint32 cbNewBody,
-                                    uint32* pNewSize)
+    // Assemble an outbound frame [MsgHdr][proto header][body] from the given
+    // header and body spans (either may be the originals or a rewritten copy),
+    // reusing the original MsgHdr's eMsg. One buffer from the send pool.
+    inline uint8* BuildSendPacket(const uint8* pubData,
+                                  const uint8* pHdr, uint32 cbHdr,
+                                  const uint8* pBody, uint32 cbBody,
+                                  uint32* pNewSize)
     {
-        *pNewSize = sizeof(MsgHdr) + cbHdr + cbNewBody;
+        *pNewSize = sizeof(MsgHdr) + cbHdr + cbBody;
         if (*pNewSize > sizeof(g_SendPacketPool[0])) return nullptr;
 
         uint8* buf = g_SendPacketPool[g_SendPacketPoolIdx];
@@ -265,7 +269,7 @@ namespace {
         out->eMsg         = orig->eMsg;
         out->headerLength = cbHdr;
         memcpy(buf + sizeof(MsgHdr), pHdr, cbHdr);
-        memcpy(buf + sizeof(MsgHdr) + cbHdr, pNewBody, cbNewBody);
+        memcpy(buf + sizeof(MsgHdr) + cbHdr, pBody, cbBody);
         g_SendPacketPoolIdx = (g_SendPacketPoolIdx + 1) % kPacketPoolSize;
         return buf;
     }
@@ -829,65 +833,13 @@ namespace Hooks_NetPacket_UserStats {
 
 
 // ════════════════════════════════════════════════════════════════
-//  Hooks_NetPacket_ETicket
-//
-//  Incoming: CMsgClientRequestEncryptedAppTicketResponse (eMsg 5527)
-// ════════════════════════════════════════════════════════════════
-namespace Hooks_NetPacket_ETicket {
-
-    void HandleEncryptedAppTicketResponse(const uint8* pBody, uint32 cbBody)
-    {
-        CMsgClientRequestEncryptedAppTicketResponse resp;
-        if (!resp.ParseFromArray(pBody, cbBody)) {
-            LOG_NETPACKET_WARN("ClientRequestEncryptedAppTicketResponse: failed to ParseFromArray");
-            return;
-        }
-        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: original body:\n{}", resp.DebugString());
-
-        if (resp.eresult() == k_EResultOK) return;
-        if (!LuaConfig::HasDepot(resp.app_id())) return;
-
-        auto ticket = AppTicket::GetEncryptedTicketFromCredentialStore(resp.app_id());
-        if (ticket.empty()) return;
-
-        if (!resp.mutable_encrypted_app_ticket()->ParseFromArray(
-                ticket.data(), static_cast<int>(ticket.size()))) {
-            LOG_NETPACKET_WARN("ClientRequestEncryptedAppTicketResponse: failed to ParseFromArray EncryptedAppTicket");
-            return;
-        }
-
-        resp.set_eresult(k_EResultOK);
-
-        auto encSize = resp.ByteSizeLong();
-        if (encSize > sizeof(g_NewBody)) {
-            LOG_NETPACKET_WARN("ClientRequestEncryptedAppTicketResponse: modified message too large");
-            return;
-        }
-        if (!resp.SerializeToArray(g_NewBody, sizeof(g_NewBody))) {
-            LOG_NETPACKET_WARN("ClientRequestEncryptedAppTicketResponse: failed to SerializeToArray modified response");
-            return;
-        }
-        
-        LOG_NETPACKET_DEBUG("ClientRequestEncryptedAppTicketResponse: modified body:\n{}", resp.DebugString());
-
-        g_cbNewBody = static_cast<uint32>(encSize);
-        g_NeedReplaceBody = true;
-    }
-
-} // namespace Hooks_NetPacket_ETicket
-
-
-// ════════════════════════════════════════════════════════════════
 //  Hooks_NetPacket_OwnershipTicket
 //
 //  Incoming: MsgClientGetAppOwnershipTicketResponse (eMsg 858).
 //  Some Denuvo titles (e.g. Suicide Squad: KTJL) verify ownership via this
-//  network message instead of the IPC GetAppOwnershipTicketExtendedData hook,
-//  so OST's IPC ownership spoof never engages and the real (non-owning) account
-//  leaks through -> 88500012. 858 is a legacy NON-protobuf message with no
-//  schema in-tree and responses of varying size, so log the raw layout first;
-//  the spoof (inject the owner's signed ticket from the credential store) is
-//  wired once the exact field offsets are confirmed from a live capture.
+//  network message rather than the IPC GetAppOwnershipTicketExtendedData hook,
+//  so the IPC ownership spoof never engages and the real (non-owning) account
+//  leaks through -> 88500012. Inject the owner's signed ticket here too.
 // ════════════════════════════════════════════════════════════════
 namespace Hooks_NetPacket_OwnershipTicket {
 
@@ -992,25 +944,17 @@ namespace Hooks_NetPacket_Licenses {
 // ════════════════════════════════════════════════════════════════
 //  Hooks_NetPacket_ManifestProbe
 //
-//  Originates ContentServerDirectory.GetManifestRequestCode#1 rather
-//  than waiting for Steam to ask, and logs the code that comes back.
+//  Originates ContentServerDirectory.GetManifestRequestCode#1 rather than
+//  waiting for Steam to ask. Initiating a request needs three things Steam
+//  normally supplies, which we borrow:
+//    * the websocket object  — only visible inside the send hook
+//    * a valid header        — a real outbound header is kept as a template
+//                              (steamid/session must be right)
+//    * a jobid               — from a high range that can't collide with Steam's
 //
-//  Everything else in this file reacts: it rewrites frames Steam is
-//  already sending, or manufactures inbound ones. This is the only
-//  path that initiates, which needs three things Steam normally
-//  supplies and we have to borrow:
-//
-//    * the websocket object    — only visible inside the send hook
-//    * a valid header          — steamid/session must be right, so a
-//                                real outbound header is kept as a
-//                                template rather than built from parts
-//    * a jobid                 — taken from a high, distinctive range
-//                                so it can never collide with Steam's
-//
-//  Calling oBBuildAndAsyncSendFrame directly bypasses the send hook,
-//  so Hooks_NetPacket_Manifest::HandleSend never sees these and no
-//  provider fetch is started for them. The reply still passes through
-//  that namespace's HandleRecv, which bails on an unrecognised jobid.
+//  Sending via oBBuildAndAsyncSendFrame bypasses the send hook, so
+//  Hooks_NetPacket_Manifest::HandleSend never sees these and starts no provider
+//  fetch. The reply still reaches that HandleRecv, which bails on an unknown jobid.
 // ════════════════════════════════════════════════════════════════
 namespace Hooks_NetPacket_ManifestProbe {
 
@@ -1279,22 +1223,17 @@ namespace Hooks_NetPacket_Manifest {
                 g_SentRequests[jobId] = {depotId, manifestGid};
         }
 
-        // ── Injection path: only Lua depots we don't own get their code swapped
-        //    for a fetched one. Everything else passes through untouched (and is
-        //    a passive-capture candidate above). ──────────────────────────────
+        // Injection path: only Lua depots we don't own get their code swapped for
+        // a fetched one. Everything else passes through (and was a passive-capture
+        // candidate above).
         if (!LuaConfig::HasDepot(depotId)) return false;
 
-        // A depot can be both Lua-added and genuinely owned — 680 of them on one
-        // test machine. There Steam is about to receive a real, working code, so
-        // replacing it with a fetched one can only make things worse: since Valve
-        // made codes depot-bound the fetched one is carrier-minted and the CDN
-        // 401s it, turning a download that would have worked into "Failed
-        // downloading 1 manifests".
-        //
-        // HasDepot(checkOwned=true) above is meant to catch this but cannot: it
-        // tests OwnedAppIdSet, which MarkOwned fills with *app* ids, against the
-        // *depot* id passed here. BuildDepotDependency has already recorded the
-        // depot -> app mapping (it runs seconds earlier), so bridge through that.
+        // A depot can be both Lua-added and genuinely owned. There Steam already
+        // has a real, working code; replacing it with a fetched (carrier-minted)
+        // one makes the CDN 401 — "Failed downloading 1 manifests". HasDepot's
+        // checkOwned can't catch this: it tests OwnedAppIdSet (filled with *app*
+        // ids) against a *depot* id. Bridge through BuildDepotDependency's already-
+        // recorded depot -> app mapping instead.
         AppId_t  seenApp = 0;
         uint64_t seenGid = 0;
         if (Hooks_Manifest::LookupDepot(depotId, seenApp, seenGid) &&
@@ -1312,30 +1251,21 @@ namespace Hooks_NetPacket_Manifest {
         LOG_MANIFEST_DEBUG("GetManifestRequestCode send: depot={} gid={} jobid={} app_id={}",
                             depotId, manifestGid, jobId, appId);
 
-        // Pre-seed <steam>\depotcache from the archive for the EXACT manifest
-        // Steam is asking a code for. This request is the ground truth of what
-        // Steam will download - BuildDepotDependency's gid can differ (an ACF-
-        // pinned target vs the resolved latest), so trigger the fetch here where
-        // the gid is authoritative. Detached + best-effort; if the archive has it,
-        // Steam's own retry (~30 s) finds the manifest on disk and skips the code
-        // path entirely. A miss just falls through to the fetched-code attempt.
+        // Pre-seed <steam>\depotcache from the archive for the EXACT manifest Steam
+        // is requesting a code for (this gid is authoritative; BuildDepotDependency's
+        // can differ). Detached + best-effort: on a hit Steam's ~30 s retry finds the
+        // manifest on disk and skips the code path; a miss falls through below.
         {
             const AppId_t  a = appId;
             const uint32   d = depotId;
             const uint64   g = manifestGid;
-            // A code request fires for BOTH real user downloads and Steam's
-            // background scheduled-update retries (~every 30 s). Only an app that
-            // is actively downloading is a real user action; only then do we
-            // bypass the negative cache (fetch fresh, to pick up a just-supplied
-            // manifest) and surface the "not ready" box. Scheduled/queued requests
-            // ride the negative cache and stay silent, so they neither hammer the
-            // archive nor spam popups.
-            // A game's DLC depots carry the DLC app id, but only the BASE game is
-            // marked downloading - so checking this depot's own app id misses it
-            // (verified: appActive=false while dlCount=1 during a Sims 4 DLC
-            // download). Use "is any app actively downloading": true during a real
-            // user download, false at idle startup when Steam is only retrying its
-            // scheduled-update queue.
+            // Code requests fire for both real user downloads and Steam's ~30 s
+            // background retries. Only bypass the negative cache (fetch fresh) and
+            // surface the "not ready" box for the former; retries stay silent.
+            // Gauge it by "is any app actively downloading", not this depot's own
+            // app id: DLC depots carry the DLC app id but only the BASE game is
+            // marked downloading (verified appActive=false while dlCount=1 on a
+            // Sims 4 DLC download).
             const bool active = Hooks_SteamUI::ActiveDownloadCount() > 0;
             OSTPlatform::Thread::StartDetached([a, d, g, active]() -> uint32_t {
                 bool notArchived = false;
@@ -1346,13 +1276,10 @@ namespace Hooks_NetPacket_Manifest {
             });
         }
 
-        // Note: a manifest already present in config\depotcache does NOT let us
-        // skip this. Measured 2026-09-09 — depot 4889481's manifest was on disk
-        // and Steam still requested a code, put it straight into the CDN path
-        // (/depot/<d>/manifest/<gid>/5/<code>) and downloaded the manifest
-        // afresh. Answering with a placeholder produced 401 on every CDN and
-        // "update canceled : Failed downloading 1 manifests". The code is used
-        // and must be genuine.
+        // A manifest already on disk in config\depotcache does NOT let us skip
+        // this. Measured 2026-09-09: depot 4889481's manifest was present and Steam
+        // still requested a code and re-downloaded via the CDN; a placeholder code
+        // 401'd every CDN ("Failed downloading 1 manifests"). The code must be real.
         auto task = std::async(std::launch::async,
             [manifestGid, depotId, appId]() -> uint64 {
                 uint64 code = 0;
@@ -1544,7 +1471,7 @@ namespace Hooks_NetPacket_RichPresence {
         if (appid) {
             entry->set_game_played_app_id(appid);
             entry->set_gameid(static_cast<uint64>(appid));
-            std::string name = Hooks_Misc::GetGameNameByAppID(appid);
+            std::string name = Hooks_Misc::GetDisplayName(appid);
             if (!name.empty()) entry->set_game_name(name);
             entry->clear_rich_presence();
             auto it = g_RPKvsByAppId.find(appid);
@@ -1630,6 +1557,36 @@ namespace Hooks_NetPacket_RichPresence {
         if (BuildInject(g_PlayingAppId)) g_InjectPending = true;
     }
 
+    // -netfix: the rich-presence upload's proto header carries routing_appid =
+    // the real appid (the game runs as itself). Rewrite it to the relay appid so
+    // the friends-list "Join Game" / rich-presence connect resolves in the 480
+    // pool the peer shares (SLSsteam sendRichPresenceUpload parity). Body is left
+    // untouched. Returns true and fills g_SendNewHdr when it rewrote the header.
+    bool RewriteRPRoutingAppId(const uint8* pHdr, uint32 cbHdr)
+    {
+        if (!Hooks_Misc::IsNetFixActive()) return false;
+
+        CMsgProtoBufHeader hdr;
+        if (!hdr.ParseFromArray(pHdr, cbHdr)) return false;
+
+        const AppId_t real  = Hooks_Misc::NetFixRealAppId();
+        const AppId_t relay = Hooks_Misc::NetFixFakeAppId();
+
+        if (!relay || !hdr.has_routing_appid() || hdr.routing_appid() != real)
+            return false;
+
+        hdr.set_routing_appid(relay);
+        g_cbSendNewHdr = static_cast<uint32>(hdr.ByteSizeLong());
+
+        if (g_cbSendNewHdr > kMaxHdrSize || !hdr.SerializeToArray(g_SendNewHdr, kMaxHdrSize)) {
+            LOG_RICHPRESENCE_WARN("netfix RP: header re-encode failed ({} bytes)", g_cbSendNewHdr);
+            return false;
+        }
+    
+        LOG_RICHPRESENCE_INFO("netfix RP: routing_appid {} -> {}", real, relay);
+        return true;
+    }
+
     void TrackSend(const CMsgClientGamesPlayed& msg, const uint8* pHdr, uint32 cbHdr)
     {
         if (g_LocalSteamId == 0) {
@@ -1654,8 +1611,14 @@ namespace Hooks_NetPacket_RichPresence {
         // Only track when the topmost is an unlocked AppId we can inject for.
         // Owned games on top let the server's natural broadcast paint the
         // cache; -onlinefix games are already handled by the OnlineFix path.
+        // -netfix presents the game as the relay appid via the games-played
+        // rewrite below and lets the server broadcast paint it (480 is owned by
+        // all), so exclude the real appid here or the self-inject would fight it.
+        const bool isNetFixApp =
+            Hooks_Misc::IsNetFixActive() && topmost == Hooks_Misc::NetFixRealAppId();
         AppId_t newTracked = 0;
-        if (topmost != 0 && topmost != kOnlineFixAppId && LuaConfig::HasDepot(topmost))
+        if (topmost != 0 && topmost != Hooks_Misc::OnlineFixFakeAppId()
+            && !isNetFixApp && LuaConfig::HasDepot(topmost))
             newTracked = topmost;
 
         if (g_PlayingAppId == newTracked) return;
@@ -1777,18 +1740,35 @@ namespace Hooks_NetPacket_OnlineFix {
             auto* game = msg.mutable_games_played(i);
             AppId_t appid = static_cast<AppId_t>(game->game_id() & UINT32_MAX);
 
-            // SpawnProcess rewrites pGameID to 480, so game_id is already 480.
-            // Fill game_extra_info with the real game name.
-            if (appid == kOnlineFixAppId) {
+            // -onlinefix: SpawnProcess already rewrote pGameID to the fake appid,
+            // so game_id is the fake. Only the extra_info title needs filling.
+            const AppId_t fakeAppId = Hooks_Misc::OnlineFixFakeAppId();
+            if (appid == fakeAppId) {
                 AppId_t realAppId = Hooks_Misc::ResolveAppId();
-                if (realAppId && realAppId != kOnlineFixAppId) {
-                    std::string name = Hooks_Misc::GetGameNameByAppID(realAppId);
+                if (realAppId && realAppId != fakeAppId) {
+                    std::string name = Hooks_Misc::GetDisplayName(realAppId);
                     if (!name.empty()) {
                         game->set_game_extra_info(name);
                         patched = true;
-                        LOG_ONLINEFIX_INFO("OnlineFix: 480 -> name '{}' (real appid {})",
-                            name, realAppId);
+                        LOG_ONLINEFIX_INFO("OnlineFix: {} -> name '{}' (real appid {})",
+                            fakeAppId, name, realAppId);
                     }
+                }
+            }
+            // -netfix: the game runs as its real appid, so game_id is real. Rewrite
+            // it to the relay appid (SLSsteam sendGamesPlayed parity) so friends see
+            // the relay app, then set the extra_info title.
+            else if (Hooks_Misc::IsNetFixActive() && appid == Hooks_Misc::NetFixRealAppId()) {
+                const AppId_t relay = Hooks_Misc::NetFixFakeAppId();
+                if (relay && relay != appid) {
+                    const uint64 hi = game->game_id() & ~static_cast<uint64>(UINT32_MAX);
+                    game->set_game_id(hi | relay);
+
+                    std::string name = Hooks_Misc::GetDisplayName(appid);
+                    if (!name.empty()) game->set_game_extra_info(name);
+    
+                    patched = true;
+                    LOG_ONLINEFIX_INFO("netfix: game_id {} -> {} name '{}'", appid, relay, name);
                 }
             }
         }
@@ -2132,8 +2112,9 @@ namespace {
     void SendJob(EMsg eMsg, const uint8* pBody, uint32 cbBody,
                  const uint8* pHdr, uint32 cbHdr)
     {
-        g_NeedReplaceSend = false;
-        g_SuppressSend    = false;
+        g_NeedReplaceSend    = false;
+        g_SuppressSend       = false;
+        g_NeedReplaceSendHdr = false;
 
         LOG_NETPACKET_DEBUG("Send eMsg {}({}) (cbBody={}, cbHdr={})",
                         MsgName(eMsg), static_cast<uint32>(eMsg), cbBody, cbHdr);
@@ -2161,6 +2142,8 @@ namespace {
 
         case k_EMsgClientRichPresenceUpload:           // 7501
             Hooks_NetPacket_RichPresence::TrackRPSend(pBody, cbBody);
+            g_NeedReplaceSendHdr =
+                Hooks_NetPacket_RichPresence::RewriteRPRoutingAppId(pHdr, cbHdr);
             return;
 
         case k_EMsgClientGetUserStats:               // 818
@@ -2236,11 +2219,6 @@ namespace {
             return;
         }
 
-        // migrated to IPC Layer Hooks_IPC_ISteamUser::GetEncryptedAppTicketResponse
-        // case k_EMsgClientRequestEncryptedAppTicketResponse:     // 5527
-        //     Hooks_NetPacket_ETicket::HandleEncryptedAppTicketResponse(pBody, cbBody);
-        //     return;
-
         case k_EMsgClientGetUserStatsResponse:     // 819
             g_NeedReplaceBody = Hooks_NetPacket_UserStats::HandleRecv_ClientGetUserStatsResponse(
                 pBody, cbBody);
@@ -2310,10 +2288,14 @@ namespace {
                 return true;
             }
 
-            if (g_NeedReplaceSend) {
+            if (g_NeedReplaceSend || g_NeedReplaceSendHdr) {
                 uint32 newSize = 0;
-                uint8* buf = ReplaceSendPacket(pubData, cbHdr, pHdr,
-                                               g_SendNewBody, g_cbSendNewBody, &newSize);
+                const uint8* useHdr   = g_NeedReplaceSendHdr ? g_SendNewHdr   : pHdr;
+                const uint32 useCbHdr = g_NeedReplaceSendHdr ? g_cbSendNewHdr : cbHdr;
+                const uint8* useBody   = g_NeedReplaceSend ? g_SendNewBody   : pBody;
+                const uint32 useCbBody = g_NeedReplaceSend ? g_cbSendNewBody : cbBody;
+                uint8* buf = BuildSendPacket(pubData, useHdr, useCbHdr,
+                                             useBody, useCbBody, &newSize);
                 result = buf
                     ? oBBuildAndAsyncSendFrame(pObject, eWebSocketOpCode, buf, newSize)
                     : oBBuildAndAsyncSendFrame(pObject, eWebSocketOpCode, pubData, cubData);
@@ -2329,18 +2311,11 @@ namespace {
 
     HOOK_FUNC(RecvPkt, void*, void* pThis, CNetPacket* pPacket)
     {
-        // Identify the packet layout before anything reads or writes a field.
-        //
-        // This must stay ahead of TryInject/Drain below: those overwrite the
-        // data pointer and size with our own buffers, so probing afterwards
-        // would be measuring whichever offset we had already guessed. Until the
-        // layout is known the packet is handed straight back untouched, so a
-        // field is never accessed at an unverified offset.
-        //
-        // Skipping costs nothing meaningful: RecvJob only acts on protobuf
-        // messages, which is exactly the set the probe latches on, and a Multi
-        // is re-delivered per sub-message. Injections and queued responses are
-        // delayed, not dropped.
+        // Identify the packet layout before any field is read or written, and
+        // before TryInject/Drain below (which overwrite data/size with our own
+        // buffers). Until it's known, the packet passes straight through, so no
+        // field is touched at an unverified offset — injections and queued
+        // responses are delayed, not dropped.
         if (!pPacket) return oRecvPkt(pThis, pPacket);
         if (!NetPkt::IsResolved() && !TryResolveLayout(pPacket))
             return oRecvPkt(pThis, pPacket);

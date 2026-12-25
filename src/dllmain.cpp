@@ -1,5 +1,6 @@
 #include "dllmain.h"
 #include "Hook/HookManager.h"
+#include "Hook/Patch_NetworkCert.h"
 #include "Utils/Config/Config.h"
 #include "Utils/Config/ConfigFileWatcher.h"
 #include "Utils/Config/LuaFileWatcher.h"
@@ -96,6 +97,10 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
     SteamUI::CoreHook();
     SteamClient::CoreHook();
 
+    // No steam.exe-side CheckCertAppID patch here: the operative one runs in-game
+    // (GameNetFixThread); Hooks_Misc patches the client only when a -netfix game
+    // launches, not for every user.
+
     // Surface any functions that FindPattern() could not locate.
     PatternLoader::ReportMissingFunctions();
 
@@ -145,17 +150,81 @@ static uint32_t InitThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule)
     return 0;
 }
 
+// Loaded into a GAME process by runtime injection for a -netfix game (see
+// Pipe/Features/Injection) or a dwmapi/xinput proxy beside the game exe. The game's
+// steam_api64 loads steamclient64 in-process and GameNetworkingSockets' CheckCertAppID
+// runs THERE, not in steam.exe, so the 480-cert patch must run in the game too (as
+// netsock's LD_AUDIT does on Linux). Only the cert patch runs here.
+static uint32_t GameNetFixThread(OSTPlatform::DynamicLibrary::ModuleHandle selfModule) {
+    // pid-unique: injected from the Steam-root DLL, the module dir is Steam's own, so
+    // a plain "main" would collide with the Steam client's main.log.
+    Log::Init(selfModule, "game-" + std::to_string(GetCurrentProcessId()));
+    {
+        char exePath[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+
+        LOG_INFO("GameNetFixThread: loaded in game process pid={} exe=\"{}\"",
+                 GetCurrentProcessId(), exePath);
+    }
+    LOG_INFO("GameNetFixThread: waiting for steam_api64.dll + steamclient64.dll (<=120s)");
+
+    // steam_api64.dll maps steamclient64.dll lazily (at SteamAPI_Init), after our
+    // proxy's DllMain runs. Poll until both are present, then patch before the game
+    // opens any P2P connection. Require steam_api64 so we never patch a non-game
+    // Steam helper that happened to load the proxy; give up quietly otherwise.
+    HMODULE steamclient = nullptr;
+    bool loggedApi = false;
+    int i = 0;
+
+    for (; i < 480 && !steamclient; ++i) {   // ~120s at 250ms
+        if (GetModuleHandleW(L"steam_api64.dll")) {
+            if (!loggedApi) {
+                loggedApi = true;
+                LOG_INFO("GameNetFixThread: steam_api64.dll present after {} polls (~{}ms)",
+                         i, i * 250);
+            }
+
+            steamclient = GetModuleHandleW(L"steamclient64.dll");
+        }
+    
+        if (!steamclient) Sleep(250);
+    }
+
+    if (!steamclient) {
+        LOG_WARN("GameNetFixThread: steam_api64/steamclient64 not found after {} polls; "
+                 "cert patch skipped (steam_api64 seen={})", i, loggedApi);
+        return 0;
+    }
+
+    LOG_INFO("GameNetFixThread: steamclient64.dll base={} after {} polls (~{}ms); applying cert patch",
+             static_cast<void*>(steamclient), i, i * 250);
+
+    const bool ok = NetworkCertPatch::Apply(
+        reinterpret_cast<OSTPlatform::DynamicLibrary::ModuleHandle>(steamclient));
+    LOG_INFO("GameNetFixThread: cert patch {} — game-process init complete",
+             ok ? "SUCCEEDED (480 cert now accepted for the real appid)"
+                : "FAILED (join will still be rejected; check the lines above)");
+
+    return 0;
+}
+
+static bool IsProcessNamed(const char* exe)
+{
+    char exePath[MAX_PATH];
+    if (!GetModuleFileNameA(nullptr, exePath, MAX_PATH)) return false;
+
+    const char* name = strrchr(exePath, '\\');
+    name = name ? name + 1 : exePath;
+    return _stricmp(name, exe) == 0;
+}
+
 // True only when the host process is steam.exe. The proxy DLLs already gate injection to
 // Steam, but rundll32 loads this DLL directly to service a bst:// link — there we must NOT
 // run the Steam-injection machinery (steamclient load, hooks, watchers); the TokeerUri
 // export does its work standalone.
 static bool IsSteamHost()
 {
-    char exePath[MAX_PATH];
-    if (!GetModuleFileNameA(nullptr, exePath, MAX_PATH)) return false;
-    const char* name = strrchr(exePath, '\\');
-    name = name ? name + 1 : exePath;
-    return _stricmp(name, "steam.exe") == 0;
+    return IsProcessNamed("steam.exe");
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
@@ -163,13 +232,17 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
     if (dwReason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(hModule);
-        if (!IsSteamHost())
-            return TRUE;   // e.g. rundll32 bst:// handler — no injection here
+        const auto selfModule = reinterpret_cast<OSTPlatform::DynamicLibrary::ModuleHandle>(hModule);
+
         // Hand off all real work to a worker thread to avoid running file I/O,
         // module loading and detour transactions under the loader lock.
-        OSTPlatform::Thread::StartDetached([module = reinterpret_cast<OSTPlatform::DynamicLibrary::ModuleHandle>(hModule)] {
-            return InitThread(module);
-        });
+        if (IsSteamHost()) {
+            OSTPlatform::Thread::StartDetached([selfModule] { return InitThread(selfModule); });
+        } else if (!IsProcessNamed("rundll32.exe")) {
+            // Dropped next to a game exe: patch the game's own steamclient64.dll.
+            OSTPlatform::Thread::StartDetached([selfModule] { return GameNetFixThread(selfModule); });
+        }
+        // else rundll32 bst:// handler — no injection here.
     }
     else if (dwReason == DLL_PROCESS_DETACH && IsSteamHost())
     {
