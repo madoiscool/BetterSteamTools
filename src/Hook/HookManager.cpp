@@ -7,6 +7,7 @@
 #include "Hooks_Misc.h"
 #include "Hooks_NetPacket.h"
 #include "Hooks_Package.h"
+#include "Hooks_ServerBrowser.h"
 #include "Hooks_SteamUI.h"
 #include "Utils/HookSupport/VehCommon.h"
 
@@ -32,6 +33,7 @@ namespace SteamClient {
         Hooks_Misc::Install();
         Hooks_NetPacket::Install();
         Hooks_Package::Install();
+        Hooks_ServerBrowser::Install();   // no-op unless [network] server_browser_relay
     }
 
     void CoreUnhook() {
@@ -43,6 +45,7 @@ namespace SteamClient {
         Hooks_Misc::Uninstall();
         Hooks_NetPacket::Uninstall();
         Hooks_Package::Uninstall();
+        Hooks_ServerBrowser::Uninstall();
         VehCommon::DisarmAll();
         VehCommon::RemoveHandler();
     }
