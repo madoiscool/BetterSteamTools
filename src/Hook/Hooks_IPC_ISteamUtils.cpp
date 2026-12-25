@@ -39,6 +39,14 @@ namespace {
         GetAppIDResp resp{pWrite};
         if (!resp.ok()) return;
 
+        // -netfix game pipe with P2P up: match the 480 session cert.
+        if (Hooks_Misc::NetFixReportsRelayAppId() && realAppId == Hooks_Misc::NetFixRealAppId()) {
+            const AppId_t fake = Hooks_Misc::NetFixFakeAppId();
+            if (resp.returnValue() != fake) resp.set_returnValue(fake);
+    
+            return;
+        }
+
         // Read what steamclient just wrote, decide whether to spoof.
         const AppId_t current = resp.returnValue();
         if (current == realAppId) return;
