@@ -140,3 +140,75 @@ enabled = false
 #   "https://git.lua.tools/luatools/steam-monitor/raw/branch/{channel}/{component}/{sha256}.toml",
 #   "https://raw.githubusercontent.com/madoiscool/steam-monitor/{channel}/{component}/{sha256}.toml",
 # ]
+
+[network]
+# Custom fake AppIds for the -onlinefix relay path — parity with SLSsteam's
+# FakeAppIds. The game is launched under the fake (relay) AppId; by default that
+# is 480 (Spacewar). Override it per game, or set a wildcard default with key "0".
+#
+# Keys are the REAL appid as a quoted integer, values are the fake relay appid.
+# Key "0" is the wildcard used for any -onlinefix game not explicitly listed.
+#
+# [network.fake_app_ids]
+# "5551820" = 480   # Pave the Universe -> Spacewar relay
+# "0"       = 480   # default for every other -onlinefix game
+#
+# [network.game_titles] — SLSsteam GameTitles parity. The name friends see for a
+# relayed game, overriding the real title. Without an entry, friends see the game
+# as the relay app (e.g. Spacewar) with the REAL name as its extra-info text; add
+# an entry to hide the real name too. Keys are the REAL appid (quoted integer).
+#
+# [network.game_titles]
+# "5551820" = "Spacewar"   # fully hide Pave as Spacewar, like SLSsteam GameTitles
+#
+# -netfix (for games that refuse to run as 480, e.g. Pave the Universe, which
+# prints "Steam is off for this session"): add -netfix to the game's Steam launch
+# options instead of -onlinefix. The game launches as its REAL appid (Steam stays
+# on), but steamclient's networking-class IPC frames (Matchmaking, Networking,
+# NetworkingSockets, Friends, …) are processed as the relay appid — so the lobby,
+# P2P sockets and session cert all sit in the 480 pool that SLSsteam / Online-Fix
+# peers share. This is the Windows equivalent of SLSsteam's FakeAppIds +
+# runIPCFrame per-interface model. The relay appid comes from fake_app_ids below
+# (default 480). Combine with: addappid for ownership, and the built-in cert patch
+# (CheckCertAppID, Hook/Patch_NetworkCert) which accepts the relay cert. The cert
+# patch is appid-agnostic, so it works with any relay appid chosen here.
+#
+# -onlinefix vs -netfix: -onlinefix launches the game AS the relay appid (simpler,
+# but breaks any game that self-checks its launch appid). -netfix keeps the real
+# launch appid and only routes networking — use it when -onlinefix turns Steam off.
+#
+# netfix_auto_inject — because a -netfix game runs as its real appid, the cert patch
+# (CheckCertAppID) must run INSIDE the game process. By default OpenSteamTool injects
+# itself into the game at launch to do this (no files land in the game folder — the
+# Windows analog of SLSsteam's netsock LD_AUDIT launch option). Set this to false to
+# opt out of the injection and instead drop the dwmapi.dll + OpenSteamTool.dll proxy
+# next to the game exe yourself (the game loads dwmapi, which loads OpenSteamTool).
+# netfix_auto_inject = true
+#
+# netfix_client_cert_patch — when a -netfix game launches, also patch CheckCertAppID
+# in the Steam client (steam.exe) as a safety net for any cert check that runs there
+# outside a networking frame. ON by default. Set false for SLSsteam-exact behaviour
+# (SLSsteam never patches the client cert; the in-game patch still runs either way).
+# netfix_client_cert_patch = true
+#
+# For EOS (Epic Online Services) games, this + the game-folder eos-proxy
+# (github.com/yesyes0649/eos-proxy, Windows-native, used as-is) give EOS parity:
+# FakeAppIds/ownership makes GetAuthTicketForWebApi succeed, which EOS titles gate
+# on before calling their networking functions.
+#
+# server_browser_relay — for -netfix games that use the Steam INTERNET SERVER
+# BROWSER (dedicated servers), not just P2P/lobbies. SLSsteam
+# RequestInternetServerList/GetServerDetails parity: the server-list query is sent
+# under the relay appid and the real appid is restored on each result, so a cracked
+# dedicated-server game's browser meets peers in the relay pool. OFF by default: it
+# detours two steamclient functions located by RTTI and is UNTESTED (irrelevant to
+# P2P titles like Pave). Enable only for a -netfix dedicated-server game; it
+# self-disables and logs if the functions cannot be resolved.
+# server_browser_relay = false
+#
+# server_browser_appid_offset / server_browser_rtti_name — tune the server-browser
+# relay without a rebuild. The appId offset in gameserverdetails_t (default 0x90) is
+# SLSsteam's Linux layout and UNVERIFIED on Windows; the RTTI name is the decorated
+# class whose vtable is hooked. Override either if a real steamclient64 differs.
+# server_browser_appid_offset = 0x90
+# server_browser_rtti_name = ".?AVCSteamMatchMakingServers@@"
